@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Pressure editor</title>
+<style>
+  html,body{margin:0;background:#070b14;color:#e6edf7;font:13px Inter,system-ui,"Segoe UI",sans-serif;overflow:hidden}
+  .bar{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;padding:6px 2px}
+  button{font:inherit;background:#111c33;color:#dbe6fa;border:1px solid #2a3b5f;border-radius:7px;padding:6px 14px;cursor:pointer}
+  button:hover{border-color:#22d3ee} button.primary{background:#0e7490;border-color:#22d3ee}
+  .k{font-size:12px;white-space:nowrap} .hint{color:#8fa0bd;font-size:12px}
+  #box{height:440px;border:1px solid #1d2a45;border-radius:12px;background:#0a1120;position:relative}
+  canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+</style>
+</head>
+<body>
+<div class="bar">
+  <button id="go" class="primary">Find airfoil for this pressure</button>
+  <button id="reset">Reset curve</button>
+  <span class="k" style="color:#22d3ee">&#9679; Upper target</span>
+  <span class="k" style="color:#fbbf24">&#9679; Lower target</span>
+  <span class="k hint">dotted = current airfoil</span>
+  <span class="hint" id="msg">Drag the dots up or down.</span>
+</div>
+<div id="box"><canvas id="c"></canvas></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id), cv = $('c'), g = cv.getContext('2d');
+const HANDLES = [0.04, 0.12, 0.22, 0.35, 0.5, 0.65, 0.8, 0.91];
+const COL = {upper: '#22d3ee', lower: '#fbbf24'};
+let base = null, delta = {upper: HANDLES.map(() => 0), lower: HANDLES.map(() => 0)}, held = null, range = [-2, 1.2];
+const post = (type, data) => window.parent.postMessage(Object.assign({isStreamlitMessage: true, type}, data), '*');
+
+// smooth (monotone cubic) change of Cp between the handles, zero at both edges
+function change(side, x) {
+  const X = [0, ...HANDLES, 1], Y = [0, ...delta[side], 0];
+  let i = 0; while (i < X.length - 2 && x > X[i + 1]) i++;
+  const slope = j => {
+    if (j <= 0 || j >= X.length - 1) return 0;
+    const l = (Y[j] - Y[j - 1]) / (X[j] - X[j - 1]), r = (Y[j + 1] - Y[j]) / (X[j + 1] - X[j]);
+    return l * r <= 0 ? 0 : 2 * l * r / (l + r);
+  };
+  const h = X[i + 1] - X[i], t = (x - X[i]) / h, t2 = t * t, t3 = t2 * t;
+  return (2 * t3 - 3 * t2 + 1) * Y[i] + (t3 - 2 * t2 + t) * h * slope(i) + (-2 * t3 + 3 * t2) * Y[i + 1] + (t3 - t2) * h * slope(i + 1);
+}
+const interp = (xs, ys, x) => { let i = 0; while (i < xs.length - 2 && x > xs[i + 1]) i++; return ys[i] + (ys[i + 1] - ys[i]) * (x - xs[i]) / (xs[i + 1] - xs[i]); };
+const target = side => base.x.map((x, i) => base[side][i] + change(side, x));
+
+let W = 0, H = 0;
+const px = x => 52 + x * (W - 70), py = cp => 14 + (cp - range[0]) / (range[1] - range[0]) * (H - 52);   // negative Cp up
+function draw() {
+  const r = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+  if (!r.width || !base) return;
+  W = r.width; H = r.height; cv.width = W * d; cv.height = H * d; g.setTransform(d, 0, 0, d, 0, 0);
+  g.font = '11px system-ui'; g.lineWidth = 1;
+  const step = (range[1] - range[0]) > 6 ? 1 : 0.5;
+  for (let v = Math.ceil(range[0] / step) * step; v <= range[1] + 1e-9; v += step) {
+    g.strokeStyle = Math.abs(v) < 1e-9 ? '#2d4a7a' : '#16223c'; g.beginPath(); g.moveTo(px(0), py(v)); g.lineTo(px(1), py(v)); g.stroke();
+    g.fillStyle = '#8fa0bd'; g.textAlign = 'right'; g.fillText(v.toFixed(1), px(0) - 6, py(v) + 4);
+  }
+  for (let i = 0; i <= 10; i += 2) { g.textAlign = 'center'; g.fillStyle = '#8fa0bd'; g.fillText((i / 10).toFixed(1), px(i / 10), H - 22); }
+  g.fillText('x / c', px(0.5), H - 6);
+  g.save(); g.translate(12, H / 2); g.rotate(-Math.PI / 2); g.fillText('Cp (negative up)', 0, 0); g.restore();
+  ['upper', 'lower'].forEach(side => {
+    const line = (ys, dash, width) => {
+      g.setLineDash(dash); g.lineWidth = width; g.strokeStyle = COL[side]; g.beginPath();
+      base.x.forEach((x, i) => i ? g.lineTo(px(x), py(ys[i])) : g.moveTo(px(x), py(ys[i]))); g.stroke(); g.setLineDash([]);
+    };
+    line(base[side], [3, 4], 1.2); line(target(side), [], 2.4);
+    HANDLES.forEach((x, k) => {
+      const y = interp(base.x, base[side], x) + delta[side][k], on = held && held.side === side && held.k === k;
+      g.beginPath(); g.arc(px(x), py(y), on ? 9 : 6.5, 0, 7); g.fillStyle = on ? '#fff' : COL[side]; g.fill();
+      g.strokeStyle = '#070b14'; g.lineWidth = 2; g.stroke();
+    });
+  });
+}
+cv.addEventListener('pointerdown', e => {
+  let best = 18;
+  ['upper', 'lower'].forEach(side => HANDLES.forEach((x, k) => {
+    const d = Math.hypot(e.offsetX - px(x), e.offsetY - py(interp(base.x, base[side], x) + delta[side][k]));
+    if (d < best) { best = d; held = {side, k}; }
+  }));
+  if (held) { cv.setPointerCapture(e.pointerId); draw(); }
+});
+cv.addEventListener('pointermove', e => {
+  if (!held) return;
+  let cp = range[0] + (e.offsetY - 14) / (H - 52) * (range[1] - range[0]);
+  cp = Math.min(range[1], Math.max(range[0], cp));
+  delta[held.side][held.k] = cp - interp(base.x, base[held.side], HANDLES[held.k]);
+  $('msg').textContent = held.side + ' surface, x/c ' + HANDLES[held.k] + ': Cp ' + cp.toFixed(2);
+  draw();
+});
+['pointerup', 'pointercancel'].forEach(n => cv.addEventListener(n, () => { held = null; draw(); }));
+$('reset').onclick = () => { delta = {upper: HANDLES.map(() => 0), lower: HANDLES.map(() => 0)}; $('msg').textContent = 'Curve reset.'; draw(); };
+$('go').onclick = () => {
+  if (!base) return;
+  post('streamlit:setComponentValue', {value: {id: Date.now(), upper: target('upper'), lower: target('lower')}, dataType: 'json'});
+  $('msg').textContent = 'Solving… results appear below.';
+};
+window.addEventListener('message', e => {
+  if (e.source !== window.parent || !e.data || e.data.type !== 'streamlit:render' || base) return;
+  base = e.data.args.base;
+  const all = [...base.upper, ...base.lower], lo = Math.min(...all), hi = Math.max(...all);
+  range = [Math.floor((lo - 0.8) * 2) / 2, Math.ceil((hi + 0.3) * 2) / 2];
+  draw();
+});
+new ResizeObserver(() => { draw(); const h = document.body.scrollHeight + 4; if ($('box').offsetWidth && h > 200) post('streamlit:setFrameHeight', {height: h}); }).observe($('box'));
+post('streamlit:componentReady', {apiVersion: 1});
+post('streamlit:setFrameHeight', {height: 520});
+</script>
+</body>
+</html>

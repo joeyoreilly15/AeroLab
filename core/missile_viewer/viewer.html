@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Missile airflow</title>
+<style>
+  html,body{margin:0;background:#070b14;color:#e6edf7;font:13px Inter,system-ui,"Segoe UI",sans-serif;overflow:hidden}
+  #app{height:700px;display:grid;grid-template-columns:230px minmax(0,1fr);gap:8px}
+  #list{overflow:auto;display:flex;flex-direction:column;gap:7px;padding-right:2px}
+  .card{border:1px solid #1d2a45;background:#0d1424;border-radius:10px;padding:7px 10px;cursor:grab;user-select:none;touch-action:none;text-align:left;color:inherit;font:inherit;flex:0 0 auto}
+  .card:hover{border-color:#22d3ee} .card.on{border-color:#22d3ee;background:#0e2a3a}
+  .card b{display:block} .card span{display:block;color:#8fa0bd;font-size:11.5px}
+  .card canvas{display:block;width:100%;height:30px;margin-top:3px;pointer-events:none}
+  #right{display:flex;flex-direction:column;gap:7px;min-height:0}
+  .bar{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;background:#0d1424;border:1px solid #1d2a45;border-radius:10px;padding:7px 10px}
+  label{display:flex;gap:6px;align-items:center;color:#9fb0cc;white-space:nowrap}
+  #stage{flex:1;position:relative;border:1px solid #1d2a45;border-radius:12px;background:#0a1222;overflow:hidden;min-height:260px}
+  #stage.over{border:2px dashed #22d3ee;background:#0e2233}
+  #view{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:move}
+  #info{position:absolute;left:10px;top:8px;max-width:min(420px,80%);background:rgba(7,11,20,.82);border:1px solid #1d2a45;border-radius:9px;padding:8px 11px;pointer-events:none;line-height:1.5}
+  #info h3{margin:0;font-size:15px} #info div{color:#9fb0cc;font-size:12px}
+  #legend{position:absolute;left:10px;bottom:8px;font-size:11px;color:#8fa0bd;pointer-events:none}
+  #grad{width:170px;height:7px;border-radius:4px;background:linear-gradient(90deg,#3b6fe0,#c9d3e3,#e0524a)}
+  #empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:20px;color:#8fa0bd;font-size:15px;pointer-events:none}
+  #empty[hidden],#info[hidden]{display:none}
+  #ghost{display:none;position:fixed;z-index:9;pointer-events:none;background:#0e7490;border:1px solid #a5f3fc;border-radius:7px;padding:4px 10px;font-size:12px}
+  @media(max-width:640px){#app{grid-template-columns:1fr;grid-template-rows:150px minmax(0,1fr)}#list{flex-direction:row}.card{width:170px}#info div.extra{display:none}}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="list"></div>
+  <div id="right">
+    <div class="bar">
+      <label>Angle of attack <input type="range" id="alpha" min="-20" max="20" step="1" value="8"> <b id="av">8&deg;</b></label>
+      <label><input type="checkbox" id="lines" checked>Airflow</label>
+      <label><input type="checkbox" id="press" checked>Surface pressure</label>
+      <label><input type="checkbox" id="vort" checked>Fin vortices</label>
+      <label><input type="checkbox" id="spin">Auto-rotate</label>
+    </div>
+    <div id="stage">
+      <canvas id="view"></canvas>
+      <div id="empty">Drag a missile from the list and drop it here.<br>(Clicking a card works too.)</div>
+      <div id="info" hidden></div>
+      <div id="legend"><div id="grad"></div>suction &nbsp;&middot;&nbsp; surface pressure &nbsp;&middot;&nbsp; higher<br>Illustrative shapes and airflow, not CFD</div>
+    </div>
+  </div>
+</div>
+<div id="ghost"></div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+// Stylised shapes for pictures only. Length is 10 units, nose at x = -5. Not to scale with each other.
+// fin: [x of root leading edge, root chord, tip chord, height, leading-edge sweep, roll angle offset]
+const MODELS = [
+  {name: 'AIM-9M Sidewinder', kind: 'Short range, infrared', where: 'United States', nose: 'dome', r: .27,
+   layout: 'Small steering fins near the nose, larger fixed wings at the tail.',
+   fins: [[-3.9, .75, .15, .55, .55, 45], [3.2, 1.5, 1.0, .85, .45, 45]]},
+  {name: 'AIM-9X Sidewinder', kind: 'Short range, imaging infrared', where: 'United States', nose: 'dome', r: .27,
+   layout: 'Short fixed strakes near the nose and small tail control fins.',
+   fins: [[-3.8, .55, .35, .18, .15, 45], [3.85, .85, .55, .52, .25, 45]]},
+  {name: 'R-73', kind: 'Short range, infrared', where: 'Soviet Union / Russia', nose: 'dome', r: .30,
+   layout: 'Two sets of small surfaces near the nose and large tail wings.',
+   fins: [[-4.15, .28, .15, .28, .1, 45], [-3.45, .75, .2, .55, .5, 45], [2.7, 1.8, .9, .9, .75, 45]]},
+  {name: 'AIM-7 Sparrow', kind: 'Medium range, semi-active radar', where: 'United States', nose: 'ogive', r: .28,
+   layout: 'Large moving wings at mid body and fixed tail fins.',
+   fins: [[-.9, 1.5, .1, 1.05, 1.35, 45], [3.5, 1.2, .35, .75, .8, 45]]},
+  {name: 'AIM-120 AMRAAM', kind: 'Medium to long range, active radar', where: 'United States', nose: 'ogive', r: .25,
+   layout: 'Fixed mid-body wings and moving tail fins.',
+   fins: [[-.7, 1.15, .45, .62, .65, 45], [3.65, 1.05, .55, .72, .35, 45]]},
+  {name: 'Meteor', kind: 'Long range, active radar, ramjet', where: 'European', nose: 'ogive', r: .26, intakes: true,
+   layout: 'Two air intakes under the body feed the ramjet. Control fins at the tail.',
+   fins: [[3.9, .9, .5, .55, .35, 55]]},
+];
+
+function profile(m) {
+  const p = [], R = m.r, noseLen = m.nose === 'dome' ? R * 1.3 : 1.7;
+  for (let i = 0; i <= 12; i++) {
+    const t = i / 12;
+    const r = m.nose === 'dome' ? R * Math.sin(Math.acos(1 - Math.min(t * 1.3 / 1.3, 1))) : R * Math.pow(Math.sin(t * Math.PI / 2), .85);
+    p.push([-5 + noseLen * t, r]);
+  }
+  const start = -5 + noseLen;
+  for (let i = 1; i <= 22; i++) p.push([start + (4.85 - start) * i / 22, R]);
+  p.push([5, R * .82]);
+  return p;
+}
+const radiusAt = (p, x) => {
+  if (x <= p[0][0] || x >= p[p.length - 1][0]) return 0;
+  let i = 0; while (x > p[i + 1][0]) i++;
+  return p[i][1] + (p[i + 1][1] - p[i][1]) * (x - p[i][0]) / (p[i + 1][0] - p[i][0] || 1);
+};
+
+function build(m) {
+  const p = profile(m), faces = [], N = 20, rings = p.map(([x, r]) =>
+    Array.from({length: N}, (_, k) => { const a = k / N * 2 * Math.PI; return [x, r * Math.cos(a), r * Math.sin(a)]; }));
+  for (let i = 0; i + 1 < rings.length; i++) for (let k = 0; k < N; k++) {
+    const j = (k + 1) % N;
+    faces.push({v: [rings[i][k], rings[i + 1][k], rings[i + 1][j], rings[i][j]], part: 'body', x: p[i][0]});
+  }
+  faces.push({v: rings[rings.length - 1], part: 'nozzle'});
+  const tips = [];
+  m.fins.forEach(([x, root, tip, h, sweep, roll]) => {
+    for (let q = 0; q < 4; q++) {
+      const a = (roll + 90 * q) * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+      const at = (px, d) => [px, (m.r * .96 + d) * c, (m.r * .96 + d) * s];
+      faces.push({v: [at(x, 0), at(x + sweep, h), at(x + sweep + tip, h), at(x + root, 0)], part: 'fin', roll: a});
+      if (x > 1) tips.push(at(x + sweep + tip, h));
+    }
+  });
+  if (m.intakes) [125, 235].forEach(deg => {           // two rounded intake ducts below the body
+    const a = deg * Math.PI / 180, cy = Math.cos(a) * m.r * 1.35, cz = Math.sin(a) * m.r * 1.35, n = 10;
+    const xs = [[-1.5, .02], [-1.45, .17], [-.6, .19], [2.2, .18], [3.2, .03]];
+    const rs = xs.map(([x, r]) => Array.from({length: n}, (_, k) => { const t = k / n * 2 * Math.PI; return [x, cy + r * Math.cos(t), cz + r * Math.sin(t)]; }));
+    for (let i = 0; i + 1 < rs.length; i++) for (let k = 0; k < n; k++) faces.push({v: [rs[i][k], rs[i + 1][k], rs[i + 1][(k + 1) % n], rs[i][(k + 1) % n]], part: i === 0 ? 'nozzle' : 'duct'});
+  });
+  return {p, faces, tips};
+}
+
+// potential flow past a slender body: point sources along the axis plus 2D cross-flow
+function sources(p) {
+  const list = [], n = 40;
+  for (let i = 0; i < n; i++) {
+    const x0 = -5 + 10 * i / n, x1 = -5 + 10 * (i + 1) / n;
+    const dA = Math.PI * (radiusAt(p, x1 - .001) ** 2 - radiusAt(p, x0 + .001) ** 2);
+    if (Math.abs(dA) > 1e-5) list.push([(x0 + x1) / 2, dA]);
+  }
+  return list;
+}
+function velocity(model, q, alpha) {           // body axes: x nose to tail, y up
+  const U = Math.cos(alpha), W = Math.sin(alpha);
+  let u = U, v = W, w = 0;
+  const core = (model.p[14][1] * .8) ** 2;
+  for (const [x, m] of model.src) {
+    const dx = q[0] - x, r2 = dx * dx + q[1] * q[1] + q[2] * q[2] + core, k = U * m / (4 * Math.PI * r2 * Math.sqrt(r2));
+    u += k * dx; v += k * q[1]; w += k * q[2];
+  }
+  const R = radiusAt(model.p, q[0]), r2 = Math.max(q[1] * q[1] + q[2] * q[2], R * R);
+  if (R > 0 && r2 > 0) {
+    const f = -W * R * R / (r2 * r2);
+    v += f * (q[1] * q[1] - q[2] * q[2]); w += f * 2 * q[1] * q[2];
+  }
+  return [u, v, w];
+}
+function streamlines(model, alpha) {
+  const lines = [], seeds = [];
+  [[.38, 8], [.75, 10], [1.35, 12]].forEach(([r, n]) => { for (let k = 0; k < n; k++) { const a = (k + .5) / n * 2 * Math.PI; seeds.push([r * Math.cos(a), r * Math.sin(a)]); } });
+  const U = Math.cos(alpha), W = Math.sin(alpha);
+  for (const [oy, oz] of seeds) {
+    let q = [-7.5, oy - 6.5 * W / U, oz];
+    const pts = [q], speed = [1];
+    for (let i = 0; i < 190 && q[0] < 8; i++) {
+      const a = velocity(model, q, alpha), mid = q.map((c, j) => c + .045 * a[j]), b = velocity(model, mid, alpha);
+      q = q.map((c, j) => c + .09 * b[j]);
+      const R = radiusAt(model.p, q[0]), r = Math.hypot(q[1], q[2]);
+      if (R > 0 && r < R * 1.07) { const f = R * 1.07 / (r || 1); q = [q[0], q[1] * f, q[2] * f]; }
+      pts.push(q); speed.push(Math.hypot(...b));
+    }
+    lines.push({pts, speed});
+  }
+  return lines;
+}
+
+let current = -1, model = null, flow = [], cam = {yaw: -.55, pitch: .28, zoom: 1}, phase = 0;
+const cv = $('view'), g = cv.getContext('2d');
+const alphaRad = () => +$('alpha').value * Math.PI / 180;
+const mix = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
+function pressureColour(cp) {
+  const t = Math.max(-1, Math.min(1, cp / .22)), mid = [201, 211, 227];
+  return t < 0 ? mix(mid, [59, 111, 224], -t) : mix(mid, [224, 82, 74], t);
+}
+function colourFaces() {
+  const a = alphaRad();
+  model.faces.forEach(f => {
+    const c = [0, 1, 2].map(i => f.v.reduce((s, v) => s + v[i], 0) / f.v.length);
+    let cp = 0;
+    if (f.part === 'body') {
+      const r = Math.hypot(c[1], c[2]) || 1, k = 1.04;
+      const V = velocity(model, [c[0], c[1] * k, c[2] * k], a);
+      cp = 1 - (V[0] * V[0] + V[1] * V[1] + V[2] * V[2]);
+      if (c[0] < -4.75) cp = Math.max(cp, .35 * (1 - Math.min(1, r / model.p[14][1])) + .15);
+    }
+    f.centre = c; f.cp = cp;
+  });
+}
+function load(i) {
+  current = i; model = build(MODELS[i]); model.src = sources(model.p);
+  document.querySelectorAll('.card').forEach((c, j) => c.classList.toggle('on', i === j));
+  const m = MODELS[i];
+  $('empty').hidden = true; $('info').hidden = false;
+  $('info').innerHTML = `<h3>${m.name}</h3><div>${m.kind} &middot; ${m.where}</div><div class="extra">${m.layout}</div>`;
+  update();
+}
+function update() {
+  $('av').textContent = $('alpha').value + '°';
+  if (model) { flow = streamlines(model, alphaRad()); colourFaces(); }
+}
+function draw() {
+  const rect = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+  if (cv.width !== Math.round(rect.width * d) || cv.height !== Math.round(rect.height * d)) { cv.width = Math.round(rect.width * d); cv.height = Math.round(rect.height * d); }
+  g.setTransform(d, 0, 0, d, 0, 0); g.clearRect(0, 0, rect.width, rect.height);
+  if (!model) return;
+  const a = alphaRad(), ca = Math.cos(a), sa = Math.sin(a), cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  const scale = Math.min(rect.width / 12.5, rect.height / 7) * cam.zoom;
+  // turn into wind axes (flow horizontal, nose tilts up with angle of attack), then view
+  const view = q => {
+    const x = q[0] * ca + q[1] * sa, y = -q[0] * sa + q[1] * ca;
+    const x1 = x * cy + q[2] * sy, z1 = -x * sy + q[2] * cy;
+    const y2 = y * cp - z1 * sp, z2 = y * sp + z1 * cp, k = 30 / (30 - z2);
+    return [rect.width / 2 + x1 * scale * k, rect.height / 2 - y2 * scale * k, z2];
+  };
+  const items = [];
+  model.faces.forEach(f => {
+    const s = f.v.map(view), u = f.v[1].map((v, i) => v - f.v[0][i]), w = f.v[f.v.length - 1].map((v, i) => v - f.v[0][i]);
+    const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]], len = Math.hypot(...n) || 1;
+    const light = .45 + .55 * Math.abs((-.3 * n[0] + .75 * n[1] + .6 * n[2]) / len);
+    let col = f.part === 'nozzle' ? [40, 48, 62] : f.part === 'duct' ? [150, 162, 182] : [201, 211, 227];
+    if ($('press').checked) {
+      if (f.part === 'body') col = pressureColour(f.cp);
+      if (f.part === 'fin') {              // windward side warm, leeward side cool
+        const side = view(f.centre.map((v, i) => v + n[i] / len * .2))[2] > view(f.centre)[2] ? 1 : -1;
+        col = pressureColour(side * (n[1] / len) * -Math.sin(a) * .9);
+      }
+    }
+    const rgb = `rgb(${col.map(v => Math.round(v * light)).join(',')})`;
+    items.push({z: s.reduce((t, q) => t + q[2], 0) / s.length, face: s, rgb});
+  });
+  if ($('lines').checked) flow.forEach((l, li) => {
+    const s = l.pts.map(view);
+    for (let i = 0; i + 3 < s.length; i += 3) {
+      const sp2 = Math.max(0, Math.min(1, (l.speed[i] - .85) / .3));
+      const col = mix([99, 102, 241], mix([45, 212, 191], [250, 204, 21], Math.max(0, sp2 * 2 - 1)), Math.min(1, sp2 * 2));
+      const bright = ((i / 3 - phase + li * 3) % 9 + 9) % 9 < 2;
+      items.push({z: (s[i][2] + s[i + 3][2]) / 2, line: [s[i], s[i + 1], s[i + 2], s[i + 3]], rgb: `rgba(${col.join(',')},${bright ? .95 : .3})`, w: bright ? 2 : 1});
+    }
+  });
+  if ($('vort').checked && Math.abs(a) > .03) model.tips.forEach((t, ti) => {
+    const side = Math.sign(t[2]) || 1, strength = Math.min(1, Math.abs(a) / .3);
+    let prev = null;
+    for (let i = 0; i <= 80; i++) {
+      const s = i * .07, r = .03 + .16 * strength * Math.min(1, s / 2), th = side * Math.sign(a) * (s * 5 - phase * .5) + ti;
+      const q = view([t[0] + s * ca, t[1] + s * sa + r * Math.sin(th), t[2] + r * Math.cos(th)]);
+      if (prev) items.push({z: q[2], line: [prev, q], rgb: `rgba(244,114,182,${.75 * strength * (1 - i / 90)})`, w: 1.5});
+      prev = q;
+    }
+  });
+  items.sort((p, q) => p.z - q.z);
+  for (const it of items) {
+    g.beginPath();
+    (it.face || it.line).forEach((q, i) => i ? g.lineTo(q[0], q[1]) : g.moveTo(q[0], q[1]));
+    if (it.face) { g.closePath(); g.fillStyle = it.rgb; g.strokeStyle = it.rgb; g.lineWidth = .8; g.fill(); g.stroke(); }
+    else { g.strokeStyle = it.rgb; g.lineWidth = it.w; g.stroke(); }
+  }
+}
+let last = 0;
+function tick(t) {
+  if (t - last > 50) { last = t; phase = (phase + 1) % 900; if ($('spin').checked) cam.yaw += .012; draw(); }
+  requestAnimationFrame(tick);
+}
+
+// cards with side silhouettes, drag and drop (works with mouse and touch)
+function silhouette(canvas, m) {
+  const c = canvas.getContext('2d'), mdl = build(m); canvas.width = 400; canvas.height = 60;
+  const X = x => 200 + x * 36, Y = y => 30 - y * 24;
+  c.fillStyle = '#9fb7d6';
+  c.beginPath(); mdl.p.forEach((q, i) => i ? c.lineTo(X(q[0]), Y(q[1])) : c.moveTo(X(q[0]), Y(q[1])));
+  [...mdl.p].reverse().forEach(q => c.lineTo(X(q[0]), Y(-q[1]))); c.fill();
+  m.fins.forEach(([x, root, tip, h, sweep]) => [1, -1].forEach(s => {
+    c.beginPath(); [[x, m.r], [x + sweep, m.r + h * .75], [x + sweep + tip, m.r + h * .75], [x + root, m.r]].forEach((q, i) => i ? c.lineTo(X(q[0]), Y(s * q[1])) : c.moveTo(X(q[0]), Y(s * q[1]))); c.fill();
+  }));
+  if (m.intakes) { c.fillStyle = '#6f86a8'; c.fillRect(X(-1.5), Y(-m.r * .6), 4.6 * 36, 7); }
+}
+const ghost = $('ghost'), stage = $('stage');
+const overStage = e => { const r = stage.getBoundingClientRect(); return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom; };
+MODELS.forEach((m, i) => {
+  const b = document.createElement('button'); b.className = 'card';
+  b.innerHTML = `<b>${m.name}</b><span>${m.kind}</span><canvas></canvas>`;
+  $('list').appendChild(b); silhouette(b.querySelector('canvas'), m);
+  let start = null, moved = false;
+  b.addEventListener('pointerdown', e => { start = [e.clientX, e.clientY]; moved = false; b.setPointerCapture(e.pointerId); });
+  b.addEventListener('pointermove', e => {
+    if (!start) return;
+    if (Math.hypot(e.clientX - start[0], e.clientY - start[1]) > 6) moved = true;
+    if (moved) { ghost.style.display = 'block'; ghost.textContent = m.name; ghost.style.left = e.clientX + 12 + 'px'; ghost.style.top = e.clientY + 12 + 'px'; stage.classList.toggle('over', overStage(e)); }
+  });
+  b.addEventListener('pointerup', e => { if (moved && overStage(e)) load(i); start = null; ghost.style.display = 'none'; stage.classList.remove('over'); });
+  b.addEventListener('pointercancel', () => { start = null; ghost.style.display = 'none'; stage.classList.remove('over'); });
+  b.addEventListener('click', () => { if (!moved) load(i); });
+});
+let orbit = null;
+cv.addEventListener('pointerdown', e => { cv.setPointerCapture(e.pointerId); orbit = [e.clientX, e.clientY]; });
+cv.addEventListener('pointermove', e => { if (!orbit) return; cam.yaw += (e.clientX - orbit[0]) * .008; cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + (e.clientY - orbit[1]) * .008)); orbit = [e.clientX, e.clientY]; draw(); });
+['pointerup', 'pointercancel'].forEach(n => cv.addEventListener(n, () => orbit = null));
+cv.addEventListener('wheel', e => { e.preventDefault(); cam.zoom = Math.max(.35, Math.min(5, cam.zoom * Math.exp(-e.deltaY * .001))); draw(); }, {passive: false});
+$('alpha').addEventListener('input', update);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
